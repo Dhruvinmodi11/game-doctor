@@ -1,26 +1,19 @@
 <#
   Game Doctor - finds out why a PC game crashes or runs badly, shows the evidence, and offers safe fixes.
-  Menu:            GameDoctor.cmd
+  Window:          GameDoctor.cmd
+  Text menu:       GameDoctor.ps1 -Menu
   Read-only check: GameDoctor.ps1 -Game "D:\Games\My Game" [-Json] [-Explain]
   Monitor:         GameDoctor.ps1 -Watch 30
   Compare:         GameDoctor.ps1 -Before a1.json,a2.json,a3.json -After b1.json,b2.json,b3.json
 #>
 [CmdletBinding()]
-param([string]$Game, [int]$Days = 7, [switch]$Json, [switch]$Explain, [string]$Model, [ValidateRange(0, 240)][int]$Watch = 0, [string[]]$Before, [string[]]$After, [switch]$Undo)
+param([string]$Game, [int]$Days = 7, [switch]$Json, [switch]$Explain, [string]$Model, [ValidateRange(0, 240)][int]$Watch = 0, [string[]]$Before, [string[]]$After, [switch]$Undo, [switch]$Menu, [switch]$Version)
 
 Set-StrictMode -Off
-foreach ($f in 'Core', 'Fixes', 'Evidence', 'Rules', 'Insight') { . (Join-Path $PSScriptRoot "src\$f.ps1") }
+foreach ($f in 'Core', 'Fixes', 'Gpu', 'Evidence', 'Rules', 'Insight') { . (Join-Path $PSScriptRoot "src\$f.ps1") }
+$RuleFolder = Join-Path $PSScriptRoot 'rules'
 $Journal = Join-Path $env:LOCALAPPDATA 'GameDoctor\journal'
 function Say($t, $c = 'Gray') { Write-Host $t -ForegroundColor $c }
-
-function Invoke-Diagnosis([string]$Path) {
-    $ev = Get-Evidence $Path $Days
-    $set = Import-Rules (Join-Path $PSScriptRoot 'rules')
-    $changes = @()
-    if ($ev.Crashes.Count) { $changes = @(Get-ChangesBeforeCrash $ev.Crashes (Get-SystemChanges (Get-Date).AddDays(-($Days + 3)))) }
-    $ev.NotChecked = @($script:NotChecked)
-    [pscustomobject]@{ Evidence = $ev; Findings = @(Get-Findings $ev $set.Rules); RuleProblems = @($set.Problems); ChangesBefore = $changes }
-}
 
 function Show-Diagnosis($d) {
     Say ''
@@ -63,14 +56,21 @@ function Show-Compare($Before, $After) {
     $c.Warnings | ForEach-Object { Say $_ Yellow }
 }
 
+if ($Version) { '1.0.0'; return }
 if ($Undo) { Undo-LastFix $Journal; return }
 if ($Watch) { Watch-Session $Watch | Format-List; return }
 if ($Before -or $After) { if (-not ($Before -and $After)) { throw 'Give both -Before and -After captures.' }; Show-Compare $Before $After; return }
 if ($Game) {
     if (-not (Test-Path -LiteralPath $Game -PathType Container)) { throw "Folder not found: $Game" }
-    $d = Invoke-Diagnosis (Get-Item -LiteralPath $Game).FullName
+    $d = Invoke-Diagnosis (Get-Item -LiteralPath $Game).FullName $RuleFolder $Days
     if ($Json) { Get-RedactedText ($d | ConvertTo-Json -Depth 8) } else { Show-Diagnosis $d }
     if ($Explain -and -not $Json) { Say "`nAI summary (may be wrong; the findings above are the source):" Cyan; try { Say (Get-AiExplanation $d.Findings $Model) } catch { Say "AI summary unavailable: $($_.Exception.Message)" Yellow } }
+    return
+}
+
+if (-not $Menu) {
+    . (Join-Path $PSScriptRoot 'src\Window.ps1')
+    Show-GameDoctorWindow $PSScriptRoot $Journal
     return
 }
 
@@ -93,7 +93,7 @@ while ($blank -lt 5) {
             if ($p -match '^\d{1,4}$' -and [int]$p -ge 1 -and [int]$p -le $games.Count) { $p = $games[[int]$p - 1].Path }
             if (-not $p -or -not (Test-Path -LiteralPath $p -PathType Container)) { Say 'Folder not found.' Yellow; continue }
             Say 'Checking (nothing is changed)...' DarkGray
-            $d = Invoke-Diagnosis (Get-Item -LiteralPath $p).FullName
+            $d = Invoke-Diagnosis (Get-Item -LiteralPath $p).FullName $RuleFolder $Days
             if ($c -eq '3') {
                 $out = Join-Path ([Environment]::GetFolderPath('Desktop')) ('GameDoctor-report-{0}.json' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
                 Get-RedactedText ($d | ConvertTo-Json -Depth 8) | Set-Content -LiteralPath $out -Encoding UTF8

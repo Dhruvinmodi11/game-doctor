@@ -57,23 +57,6 @@ function Get-InstalledGames {
     @($out | Sort-Object Name, Path -Unique)
 }
 
-# One NVIDIA sample, or $null when nvidia-smi is missing or does not answer normally.
-function ConvertFrom-NvidiaSample([string]$Line) {
-    $p = @($Line -split ',' | ForEach-Object { $_.Trim() })
-    if ($p.Count -lt 6) { return $null }
-    $n = @()
-    foreach ($x in $p[0..4]) { $d = 0.0; if (-not [double]::TryParse($x, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { return $null }; $n += $d }
-    $mask = 0; try { $mask = [Convert]::ToInt64($p[5], 16) } catch { return $null }
-    # 0x08 hw slowdown, 0x20 software thermal, 0x40 hardware thermal, 0x80 power brake
-    [pscustomobject]@{ TempC = $n[0]; Util = $n[1]; Watts = $n[2]; VramUsedMB = $n[3]; VramTotalMB = $n[4]; Thermal = [bool]($mask -band 0x60); PowerBrake = [bool]($mask -band 0x80) }
-}
-function Get-NvidiaSample {
-    if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) { return $null }
-    $line = @(& nvidia-smi --query-gpu=temperature.gpu,utilization.gpu,power.draw,memory.used,memory.total,clocks_throttle_reasons.active --format=csv,noheader,nounits)[0]
-    if ($LASTEXITCODE -ne 0) { return $null }
-    ConvertFrom-NvidiaSample $line
-}
-
 function Get-Evidence([string]$GamePath, [int]$Days = 7) {
     $script:NotChecked.Clear()
     $since = (Get-Date).AddDays(-$Days)
@@ -130,6 +113,8 @@ function Get-Evidence([string]$GamePath, [int]$Days = 7) {
     $ai = @(Get-Process -Name 'llama-server', 'ollama_llama_server', 'ollama runner', 'jan-llama-worker', 'LM Studio' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name -Unique)
     $f['ai.modelProcesses'] = $ai.Count
     $f['ai.names'] = $ai -join ', '
+    $f['memory.pageFileMB'] = Invoke-Collector 'Page file' { [int](@(Get-CimInstance Win32_PageFileUsage -ErrorAction Stop) | Measure-Object AllocatedBaseSize -Sum).Sum }
+    if ($os) { $f['memory.totalGB'] = [math]::Round($os.TotalVisibleMemorySize / 1MB) }
     $f['vc.x64Minor'] = Invoke-Collector 'Visual C++ runtime' {
         $v = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue
         if ($v -and $v.Installed -eq 1) { [int]$v.Minor } else { 0 }
@@ -150,6 +135,15 @@ function Get-Evidence([string]$GamePath, [int]$Days = 7) {
     }
     if ($GamePath) {
         $f['game.freeGB'] = Invoke-Collector 'Disk space' { [math]::Round((New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($GamePath))).AvailableFreeSpace / 1GB, 1) }
+        $f['game.onHdd'] = Invoke-Collector 'Drive type' {
+            $root = [IO.Path]::GetPathRoot($GamePath)
+            if ($root -match '^[A-Za-z]:') {
+                $t = [string](Get-Partition -DriveLetter $root[0] -ErrorAction Stop | Get-Disk -ErrorAction Stop | Get-PhysicalDisk -ErrorAction Stop | Select-Object -First 1).MediaType
+                if ($t -eq 'HDD') { $true } elseif ($t -eq 'SSD') { $false }
+            }
+        }
+        $f['game.pathLength'] = $GamePath.Length
+        $f['game.inOneDrive'] = [bool]($env:OneDrive -and (Test-InFolder $GamePath $env:OneDrive))
         $f['game.hasAntiCheat'] = [bool]@(Get-ChildItem -LiteralPath $GamePath -Recurse -Depth 3 -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(EasyAntiCheat|BattlEye|BEService|start_protected_game)' } | Select-Object -First 1).Count
         $f['game.running'] = [bool]@(Get-Process -ErrorAction SilentlyContinue | Where-Object { Test-GameProcess $_ $GamePath @($exes | ForEach-Object { $_.Name }) }).Count
     }

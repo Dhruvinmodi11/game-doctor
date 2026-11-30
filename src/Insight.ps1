@@ -1,4 +1,4 @@
-# Insight: what changed before the first crash, play-session monitoring, capture comparison, optional local AI.
+# Insight: diagnosis, what changed before the first crash, capture comparison, optional local AI.
 
 # ---- what changed
 function Get-SystemChanges([datetime]$Since) {
@@ -16,50 +16,6 @@ function Get-ChangesBeforeCrash([object[]]$Crashes, [object[]]$Changes, [int]$Ho
     $first = $c[0].Time
     @($Changes | Where-Object { $_ -and $_.Time -le $first -and $_.Time -ge $first.AddHours(-$Hours) } | Sort-Object Time -Descending |
         ForEach-Object { [pscustomobject]@{ HoursBefore = [math]::Round(($first - $_.Time).TotalHours, 1); Type = $_.Type; What = $_.What } })
-}
-
-# ---- play-session monitor
-function Get-SessionSummary([object[]]$Samples) {
-    $s = @($Samples | Where-Object { $_ })
-    if ($s.Count -lt 3) { throw 'Too few samples to judge the session.' }
-    $busy = @($s | Where-Object { $_.Util -ge 50 })
-    $n = [math]::Max(1, $busy.Count)
-    $r = [pscustomobject]@{
-        Samples = $s.Count; LoadedSamples = $busy.Count
-        MaxTempC = ($s | Measure-Object TempC -Maximum).Maximum
-        MaxVramPercent = [math]::Round(100 * ($s | ForEach-Object { $_.VramUsedMB / $_.VramTotalMB } | Measure-Object -Maximum).Maximum)
-        ThermalPercent = [math]::Round(100 * @($busy | Where-Object { $_.Thermal }).Count / $n)
-        PowerBrakePercent = [math]::Round(100 * @($busy | Where-Object { $_.PowerBrake }).Count / $n)
-        MinFreeRamGB = ($s | Measure-Object FreeRamGB -Minimum).Minimum
-        Advice = @()
-    }
-    $enough = $busy.Count -ge 10 -and $busy.Count -ge $s.Count * 0.2
-    if (-not $busy.Count) { $r.Advice += 'The graphics card was never busy, so this session cannot show gaming limits.' }
-    elseif (-not $enough) { $r.Advice += 'Too little gaming load was recorded to judge heat or power limits.' }
-    if ($enough -and $r.ThermalPercent -ge 10) { $r.Advice += 'The graphics card slowed down because of heat. Improve cooling or lower the frame cap.' }
-    if ($enough -and $r.PowerBrakePercent -ge 10) { $r.Advice += 'The graphics card hit an external power limit. Check the charger and power mode.' }
-    if ($r.MaxVramPercent -ge 95) { $r.Advice += 'Video memory was nearly full. Lower textures one step, or close AI models.' }
-    if ($r.MinFreeRamGB -lt 1.5) { $r.Advice += 'RAM was nearly full. Close browsers or other heavy apps.' }
-    if (-not $r.Advice.Count) { $r.Advice += 'No heat, power, video-memory or RAM limit was seen in the samples.' }
-    $r
-}
-
-# Samples one line every few seconds. Uses no hooks or overlay and never touches the game process.
-function Watch-Session([int]$Minutes = 30, [int]$Every = 5) {
-    if (-not (Get-NvidiaSample)) { throw 'The session monitor needs an NVIDIA card with nvidia-smi.' }
-    $list = New-Object System.Collections.ArrayList
-    $end = (Get-Date).AddMinutes($Minutes)
-    while ((Get-Date) -lt $end) {
-        $x = Get-NvidiaSample
-        if ($x) {
-            $x | Add-Member NoteProperty FreeRamGB ([math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB, 1))
-            [void]$list.Add($x)
-        }
-        Write-Progress -Activity 'Watching your session' -Status ("{0} C, {1}% GPU, {2} samples" -f $x.TempC, $x.Util, $list.Count)
-        Start-Sleep -Seconds $Every
-    }
-    Write-Progress -Activity 'Watching your session' -Completed
-    Get-SessionSummary $list.ToArray()
 }
 
 # ---- did a change help? (CapFrameX JSON captures)
@@ -113,4 +69,14 @@ function Get-AiExplanation([object[]]$Findings, [string]$Model) {
     $body = @{ model = $Model; prompt = $prompt; stream = $false; think = $false; options = @{ temperature = 0.2 } } | ConvertTo-Json -Depth 4
     $r = Invoke-RestMethod "$script:OllamaUrl/api/generate" -Method Post -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json' -TimeoutSec 180
     Get-SafeText ([regex]::Replace([string]$r.response, '(?s)<think>.*?</think>', '').Trim()) 2000
+}
+
+# ---- one full diagnosis, used by both the window and the text version
+function Invoke-Diagnosis([string]$Path, [string]$RuleFolder, [int]$Days = 7) {
+    $ev = Get-Evidence $Path $Days
+    $set = Import-Rules $RuleFolder
+    $changes = @()
+    if ($ev.Crashes.Count) { $changes = @(Get-ChangesBeforeCrash $ev.Crashes (Get-SystemChanges (Get-Date).AddDays(-($Days + 3)))) }
+    $ev.NotChecked = @($script:NotChecked)
+    [pscustomobject]@{ Evidence = $ev; Findings = @(Get-Findings $ev $set.Rules); RuleProblems = @($set.Problems); ChangesBefore = $changes }
 }

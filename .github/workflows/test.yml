@@ -13,3 +13,9 @@ jobs:
       - name: PowerShell 7
         shell: cmd
         run: pwsh -NoProfile -File tests\Run-Tests.ps1
+      - name: Window (Windows PowerShell 5.1)
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Window.ps1
+      - name: Window (PowerShell 7)
+        shell: cmd
+        run: pwsh -NoProfile -STA -File tests\Test-Window.ps1

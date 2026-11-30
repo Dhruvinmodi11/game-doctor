@@ -1,6 +1,6 @@
 # Needs no modules. Touches only a throw-away registry key and a temp folder.
 $root = Split-Path $PSScriptRoot
-foreach ($f in 'Core', 'Fixes', 'Evidence', 'Rules', 'Insight') { . (Join-Path $root "src\$f.ps1") }
+foreach ($f in 'Core', 'Fixes', 'Gpu', 'Evidence', 'Rules', 'Insight') { . (Join-Path $root "src\$f.ps1") }
 $script:Pass = 0; $script:Fail = 0
 function Check([string]$Name, [scriptblock]$Body) {
     $ok = $false; $msg = ''
@@ -77,11 +77,24 @@ Check 'fast startup noticed' { (Ids @{ 'boot.lastType' = 1 }) -contains 'fast-st
 # sensors and session
 Check 'sensor line' { $s = ConvertFrom-NvidiaSample '79, 99, 88.5, 4100, 8188, 0x0000000000000020'; $s.TempC -eq 79 -and $s.Thermal -and -not $s.PowerBrake }
 Check 'idle bit is not thermal' { -not (ConvertFrom-NvidiaSample '44, 0, 15, 0, 8188, 0x0000000000000001').Thermal }
-Check 'sensor N/A is unknown' { $null -eq (ConvertFrom-NvidiaSample '[N/A], 1, 2, 3, 4, 0x0') }
+Check 'missing temperature is unknown, not zero' { $s = ConvertFrom-NvidiaSample '[N/A], 1, 2, 3, 4, 0x0'; $s -and $null -eq $s.TempC -and $s.VramTotalMB -eq 4 }
+Check 'broken sensor line' { $null -eq (ConvertFrom-NvidiaSample 'error') }
+$ad = @([pscustomobject]@{ Name = 'Big'; Luid = 'luid_0x00000000_0x0000aaaa'; DedicatedMB = 8000 }, [pscustomobject]@{ Name = 'Small'; Luid = 'luid_0x00000000_0x0000bbbb'; DedicatedMB = 512 })
+function Eng($pidNo, $luid, $eng, $u) { [pscustomobject]@{ Name = "pid_${pidNo}_luid_0x00000000_0x0000${luid}_phys_0_eng_${eng}_engtype_3D"; UtilizationPercentage = $u } }
+$mem = @([pscustomobject]@{ Name = 'luid_0x00000000_0x0000AAAA_phys_0'; DedicatedUsage = 4000MB })
+Check 'Windows counters: programs added, busiest engine used' { $s = ConvertFrom-WindowsSample $ad @((Eng 1 'AAAA' 0 40), (Eng 2 'AAAA' 0 30), (Eng 1 'AAAA' 1 20), (Eng 1 'BBBB' 0 5)) $mem; $s.Adapter -eq 'Big' -and $s.Util -eq 70 -and $s.VramUsedMB -eq 4000 -and $null -eq $s.TempC }
+Check 'shared-memory chip has no video-memory figure' { $s = ConvertFrom-WindowsSample $ad @(Eng 1 'BBBB' 0 90) $mem; $s.Adapter -eq 'Small' -and $null -eq $s.VramTotalMB }
+Check 'no counters, no sample' { $null -eq (ConvertFrom-WindowsSample $ad @() @()) }
+Check 'unmeasured heat is stated' { $r = Get-SessionSummary @(1..12 | ForEach-Object { [pscustomobject]@{ Adapter = 'x'; TempC = $null; Util = 99; VramUsedMB = $null; VramTotalMB = $null; Thermal = $null; PowerBrake = $null; FreeRamGB = 8 } }); $null -eq $r.ThermalPercent -and $r.NotMeasured -contains 'heat limiting' -and $r.Advice[0] -match 'could be measured' }
+$cases = @{ 'c0000374' = 'heap-corruption'; 'c000007b' = 'wrong-architecture'; 'c0000006' = 'read-from-disk-failed'; 'e0434352' = 'dotnet-exception'; 'c0000142' = 'dll-init-failed' }
+foreach ($k in $cases.Keys) { Check "code $k" { (Ids @{ 'crash.code' = $k }) -contains $cases[$k] } }
+$mods = @{ 'd3d12core.dll' = 'directx-crash'; 'nvngx_dlss.dll' = 'upscaler-crash'; 'xaudio2_9.dll' = 'audio-crash'; 'dinput8.dll' = 'mod-loader-crash' }
+foreach ($k in $mods.Keys) { Check "module $k" { (Ids @{ 'crash.module' = $k }) -contains $mods[$k] } }
+Check 'no page file' { (Ids @{ 'memory.pageFileMB' = 0 }) -contains 'no-page-file' -and -not ((Ids @{ 'memory.pageFileMB' = $null }) -contains 'no-page-file') }
 function Smp($util, $hot) { [pscustomobject]@{ TempC = 80; Util = $util; VramUsedMB = 4000; VramTotalMB = 8000; Thermal = $hot; PowerBrake = $false; FreeRamGB = 8 } }
 Check 'heat advice' { $r = Get-SessionSummary @(1..12 | ForEach-Object { Smp 99 $true }); $r.ThermalPercent -eq 100 -and $r.Advice[0] -match 'heat' }
 Check 'one busy sample gives no all-clear' { $r = Get-SessionSummary (@(Smp 99 $false) + @(1..11 | ForEach-Object { Smp 0 $false })); $r.Advice.Count -eq 1 -and $r.Advice[0] -match 'Too little' }
-Check 'steady load gives all-clear' { (Get-SessionSummary @(1..12 | ForEach-Object { Smp 99 $false })).Advice[0] -match '^No heat' }
+Check 'steady load gives all-clear' { (Get-SessionSummary @(1..12 | ForEach-Object { Smp 99 $false })).Advice[0] -match '^No limit' }
 Check 'winget up to date is success' { (Test-WingetCurrent -1978335189) -and -not (Test-WingetCurrent 1) }
 Check 'idle session gives no all-clear' { (Get-SessionSummary @((Smp 0 $false), (Smp 0 $false), (Smp 0 $false))).Advice[0] -match 'never busy' }
 # what changed
